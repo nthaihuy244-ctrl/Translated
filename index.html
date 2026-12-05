@@ -52,6 +52,11 @@
   #ocr .row .vi { font-size:20px; font-weight:600; line-height:1.35; }
   #ocr .row .zh { font-size:15px; color:var(--mute); margin-top:4px; }
   #ocr .row .py { font-size:13px; color:var(--acc); margin-top:2px; }
+  #ocr .row .zh { cursor:pointer; }
+  #ocr .row.minor { opacity:.8; padding:8px 12px; }
+  #ocr .row.minor .vi { font-size:15px; font-weight:500; color:var(--acc); }
+  #ocr .row.minor .zh { font-size:16px; color:var(--ink); }
+  #ocr .sec { margin:18px 2px 4px; color:var(--mute); font-size:13px; letter-spacing:.04em; }
   #ocr .acts { display:flex; gap:10px; justify-content:center; padding:10px 12px calc(12px + env(safe-area-inset-bottom)); background:#16161a; }
   #ocr .acts .big { background:var(--acc); color:#1a1a1a; font-weight:600; padding:12px 22px; font-size:16px; }
   #ocr .hint { color:var(--mute); font-size:14px; line-height:1.5; text-align:center; margin-top:30px; }
@@ -94,7 +99,7 @@
   <div class="body">
     <img class="pv" id="ocrImg" alt="">
     <div class="st" id="ocrSt"></div>
-    <div id="ocrOut"><div class="hint">Chụp menu, biển báo, nhãn hàng…<br>App đọc chữ Trung rồi dịch từng dòng sang tiếng Việt.<br><small>Lần đầu cần tải bộ đọc chữ (~20 MB), lần sau nhanh hơn.</small></div></div>
+    <div id="ocrOut"><div class="hint">Chụp menu, biển báo, nhãn hàng…<br>App tìm đoạn chữ Trung lớn nhất và dịch trước,<br>các mảnh nhỏ để bên dưới, chạm mới dịch.<br><small>Lần đầu cần tải bộ đọc chữ (~20 MB), lần sau nhanh hơn.</small></div></div>
   </div>
   <div class="acts">
     <button class="big" id="ocrShoot">📷 Chụp ảnh</button>
@@ -259,14 +264,89 @@ async function getWorker() {
   });
   return ocr.worker;
 }
-function shrink(file, max = 1800) {
+function shrink(file, max = 2600, min = 1700) {
   return new Promise((ok, no) => {
     const url = URL.createObjectURL(file), im = new Image();
-    im.onload = () => { const k = Math.min(1, max / Math.max(im.width, im.height)); const c = document.createElement('canvas');
-      c.width = Math.round(im.width * k); c.height = Math.round(im.height * k); c.getContext('2d').drawImage(im, 0, 0, c.width, c.height);
+    im.onload = () => { const L = Math.max(im.width, im.height); const k = L > max ? max / L : (L < min ? min / L : 1); const c = document.createElement('canvas');
+      c.width = Math.round(im.width * k); c.height = Math.round(im.height * k); const g = c.getContext('2d'); g.imageSmoothingQuality = 'high'; g.drawImage(im, 0, 0, c.width, c.height);
       URL.revokeObjectURL(url); ok(c); };
     im.onerror = () => no(new Error('img')); im.src = url;
   });
+}
+// Group OCR words into text blocks (columns/paragraphs) and score them.
+// Input: lines = [{ words: [{ text, confidence, bbox:{x0,y0,x1,y1} }] }]
+// Output: [{ text, cjk, ratio, conf, bbox, main }], in reading order.
+function groupBlocks(lines) {
+  const HAN = /[㐀-鿿豈-﫿]/g;
+  const PUN = /[，。、：；！？（）《》“”‘’…—·%¥0-9０-９,.!?:;()]/;
+  const pieces = [];
+  for (const l of lines) {
+    const ws = (l.words || []).filter(w => w.text && w.text.trim());
+    if (!ws.length) continue;
+    const hs = ws.map(w => w.bbox.y1 - w.bbox.y0).sort((a, b) => a - b);
+    const h = hs[Math.floor(hs.length / 2)] || 20;
+    let cur = [];
+    const flush = () => { if (cur.length) pieces.push(cur); cur = []; };
+    for (let i = 0; i < ws.length; i++) {
+      const w = ws[i], t = w.text.trim();
+      if (/^[|｜¦]+$/.test(t)) { flush(); continue; }               // column rule
+      if (cur.length && w.bbox.x0 - cur[cur.length - 1].bbox.x1 > h * 3) flush(); // big gap = new column
+      cur.push(w);
+    }
+    flush();
+  }
+  // per piece: keep only trustworthy words
+  const P = pieces.map(ws => {
+    const keep = ws.filter(w => {
+      const t = w.text.trim(), han = (t.match(HAN) || []).length;
+      if (han) return w.confidence >= 45;
+      if (PUN.test(t) && t.length <= 3) return w.confidence >= 50;
+      return /^[A-Za-z0-9]+$/.test(t) && w.confidence >= 85 && t.length >= 2; // clean latin word (brand, unit)
+    });
+    const hanIn = keep.reduce((n, w) => n + (w.text.match(HAN) || []).length, 0);
+    if (hanIn >= 3) for (let i = keep.length - 1; i >= 0; i--) if (/^[A-Za-z]+$/.test(keep[i].text.trim())) keep.splice(i, 1);
+    const all = ws.map(w => w.text.trim()).join('');
+    const han = (all.match(HAN) || []).length;
+    const text = keep.map(w => w.text.trim()).join(' ')
+      .replace(/([㐀-鿿＀-￯，。、：；！？（）《》“”])\s+(?=[㐀-鿿＀-￯，。、：；！？（）《》“”])/g, '$1');
+    const goodHan = keep.reduce((n, w) => n + (w.text.match(HAN) || []).length, 0);
+    const x0 = Math.min(...ws.map(w => w.bbox.x0)), x1 = Math.max(...ws.map(w => w.bbox.x1));
+    const y0 = Math.min(...ws.map(w => w.bbox.y0)), y1 = Math.max(...ws.map(w => w.bbox.y1));
+    const conf = ws.reduce((s, w) => s + w.confidence, 0) / ws.length;
+    return { text, han, goodHan, ratio: han / Math.max(1, all.replace(/\s/g, '').length), conf, bbox: { x0, y0, x1, y1 }, h: y1 - y0 };
+  }).filter(p => p.goodHan > 0 && p.ratio >= 0.35);
+  // merge pieces into blocks: same column (x overlap) and close vertically
+  P.sort((a, b) => a.bbox.y0 - b.bbox.y0);
+  const blocks = [];
+  for (const p of P) {
+    let best = null;
+    for (const b of blocks) {
+      const ov = Math.min(b.bbox.x1, p.bbox.x1) - Math.max(b.bbox.x0, p.bbox.x0);
+      const minw = Math.min(b.bbox.x1 - b.bbox.x0, p.bbox.x1 - p.bbox.x0);
+      const gap = p.bbox.y0 - b.last.bbox.y1;
+      if (ov > minw * 0.5 && gap < Math.max(b.last.h, p.h) * 1.2 && gap > -p.h * 0.8) { best = b; break; }
+    }
+    if (best) { best.items.push(p); best.last = p; best.bbox = { x0: Math.min(best.bbox.x0, p.bbox.x0), y0: best.bbox.y0, x1: Math.max(best.bbox.x1, p.bbox.x1), y1: p.bbox.y1 }; }
+    else blocks.push({ items: [p], last: p, bbox: { ...p.bbox } });
+  }
+  const out = blocks.map(b => {
+    const text = b.items.map(p => p.text).join('').replace(/\s{2,}/g, ' ').trim();
+    const goodHan = b.items.reduce((n, p) => n + p.goodHan, 0);
+    const conf = b.items.reduce((s, p) => s + p.conf, 0) / b.items.length;
+    return { text, han: goodHan, conf, lines: b.items.length, bbox: b.bbox };
+  }).filter(b => b.han > 0);
+  const maxHan = Math.max(0, ...out.map(b => b.han));
+  for (const b of out) b.main = b.han >= 12 || (b.han >= 6 && b.conf >= 80) || (b.han >= 4 && b.han >= maxHan * 0.5 && b.conf >= 60);
+  out.sort((a, b) => (a.bbox.y0 - b.bbox.y0) || (a.bbox.x0 - b.bbox.x0));
+  return out;
+}
+
+async function trLong(text) {
+  const parts = text.match(/[^。！？；!?;]+[。！？；!?;]*/g) || [text]; const chunks = []; let cur = '';
+  for (const p of parts) { if ((cur + p).length > 120 && cur) { chunks.push(cur); cur = ''; } cur += p; }
+  if (cur) chunks.push(cur);
+  const out = []; for (const c of chunks) out.push(await trZhVi(c));
+  return out.join(' ');
 }
 async function trZhVi(text) {
   const r = await fetch('https://api.mymemory.translated.net/get?q=' + encodeURIComponent(text) + '&langpair=zh-CN|vi');
@@ -286,19 +366,29 @@ async function runOcr(file) {
     ocr.img.src = c.toDataURL('image/jpeg', 0.85); ocr.img.style.display = 'block';
     ocrStatus('Đang chuẩn bị…', 0);
     const w = await getWorker();
-    const { data } = await w.recognize(c);
-    const lines = (data.lines || []).map(l => cleanLine(l.text)).filter(t => CJK.test(t) && t.replace(/[^\u3400-\u9fff]/g, '').length >= 1);
-    if (!lines.length) { ocrStatus('Không thấy chữ Trung trong ảnh. Thử chụp gần hơn, đủ sáng và thẳng góc.'); return; }
-    ocrStatus('Đang dịch ' + lines.length + ' dòng…', 0);
-    const rows = lines.map(zh => { const d = document.createElement('div'); d.className = 'row';
-      d.innerHTML = '<div class="vi loading">Đang dịch…</div><div class="zh"></div><div class="py"></div>';
-      d.querySelector('.zh').textContent = zh; d.querySelector('.py').textContent = window.pinyinPro ? pinyinPro.pinyin(zh) : '';
-      ocr.out.appendChild(d); return { zh, d }; });
-    let done = 0, i = 0;
-    async function next() { while (i < rows.length) { const r = rows[i++]; const v = r.d.querySelector('.vi');
-      try { v.textContent = await trZhVi(r.zh); } catch (e) { v.textContent = '⚠ Chưa dịch được dòng này'; }
-      v.classList.remove('loading'); v.onclick = () => speak(v.textContent, 'vi'); done++; ocrStatus('Đã dịch ' + done + '/' + rows.length + ' dòng · chạm dòng tiếng Việt để nghe', done / rows.length); } }
-    await Promise.all([next(), next(), next()]);
+    const { data } = await w.recognize(c, {}, { blocks: true, text: true });
+    const lines = []; for (const bl of (data.blocks || [])) for (const p of bl.paragraphs) for (const l of p.lines) lines.push(l);
+    const blocks = groupBlocks(lines);
+    const main = blocks.filter(b => b.main), minor = blocks.filter(b => !b.main && b.han >= 2);
+    if (!main.length && !minor.length) { ocrStatus('Không thấy chữ Trung rõ trong ảnh. Thử chụp gần hơn, đủ sáng, thẳng góc.'); return; }
+    if (!main.length) main.push(...minor.splice(0, minor.length).sort((a, b) => b.han - a.han).slice(0, 3));
+    const mk = (b, auto) => { const d = document.createElement('div'); d.className = 'row' + (auto ? '' : ' minor');
+      d.innerHTML = '<div class="vi' + (auto ? ' loading' : '') + '"></div><div class="zh"></div><div class="py"></div>';
+      d.querySelector('.vi').textContent = auto ? 'Đang dịch…' : 'Chạm để dịch';
+      d.querySelector('.zh').textContent = b.text;
+      d.querySelector('.zh').onclick = () => { const py = d.querySelector('.py'); py.textContent = py.textContent ? '' : (window.pinyinPro ? pinyinPro.pinyin(b.text) : ''); };
+      return { b, d, v: d.querySelector('.vi') }; };
+    const go = async r => { r.v.classList.add('loading'); r.v.textContent = 'Đang dịch…';
+      try { r.v.textContent = await trLong(r.b.text); } catch (e) { r.v.textContent = '⚠ Chưa dịch được đoạn này'; }
+      r.v.classList.remove('loading'); r.done = true; r.v.onclick = () => speak(r.v.textContent, 'vi'); };
+    const M = main.map(b => mk(b, true)); M.forEach(r => ocr.out.appendChild(r.d));
+    if (minor.length) {
+      const h = document.createElement('div'); h.className = 'sec'; h.textContent = 'Phần nhỏ khác (' + minor.length + ') · chạm từng mục để dịch'; ocr.out.appendChild(h);
+      minor.forEach(b => { const r = mk(b, false); r.d.onclick = e => { if (!r.done && !r.busy && e.target !== r.d.querySelector('.zh')) { r.busy = true; go(r); } }; ocr.out.appendChild(r.d); });
+    }
+    ocrStatus('Đang dịch ' + M.length + ' đoạn chính…', 0);
+    let n = 0; const queue = [...M].sort((a, b) => b.b.han - a.b.han);
+    await Promise.all([0, 1].map(async () => { while (queue.length) { await go(queue.shift()); n++; ocrStatus('Đã dịch ' + n + '/' + M.length + ' đoạn chính · chạm bản dịch để nghe, chạm chữ Trung để xem pinyin', n / M.length); } }));
   } catch (e) {
     ocrStatus(e && e.message === 'load' ? 'Không tải được bộ đọc chữ — kiểm tra mạng rồi thử lại.' : 'Có lỗi khi đọc ảnh — thử lại ảnh khác.');
   } finally { ocr.busy = false; }
