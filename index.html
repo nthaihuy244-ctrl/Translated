@@ -44,7 +44,12 @@
   #ocr .top b { flex:1; font-size:16px; }
   #ocr .top button, #ocr .acts button { background:#26262b; color:var(--ink); border:0; border-radius:999px; padding:8px 14px; font:inherit; font-size:14px; cursor:pointer; }
   #ocr .body { flex:1; overflow-y:auto; padding:12px; }
-  #ocr .pv { width:100%; max-height:34vh; object-fit:contain; border-radius:12px; background:#000; display:none; }
+  #ocr .cropw { display:none; justify-content:center; }
+  #ocr .cw { position:relative; display:inline-block; overflow:hidden; border-radius:12px; touch-action:none; user-select:none; -webkit-user-select:none; }
+  #ocr .pv { display:block; max-width:100%; max-height:52vh; pointer-events:none; }
+  #sel { position:absolute; display:none; border:2px solid var(--acc); background:rgba(255,209,102,.10); box-shadow:0 0 0 9999px rgba(0,0,0,.5); border-radius:6px; pointer-events:none; }
+  #ocr .mode { font-size:12px; color:var(--mute); margin-top:8px; text-align:center; }
+  #ocr .mode b { color:var(--acc); font-weight:600; }
   #ocr .st { margin:12px 0; color:var(--mute); font-size:14px; }
   #ocr .bar { height:6px; border-radius:3px; background:#26262b; overflow:hidden; margin-top:6px; }
   #ocr .bar i { display:block; height:100%; width:0; background:var(--acc); transition:width .2s; }
@@ -95,13 +100,15 @@
 </div>
 <div id="toast"></div>
 <div id="ocr">
-  <div class="top"><b>📷 Chụp chữ Trung → tiếng Việt</b><button id="ocrClose">Đóng</button></div>
+  <div class="top"><b>📷 Chụp chữ Trung → tiếng Việt</b><button id="ocrAI">⚙ AI</button><button id="ocrClose">Đóng</button></div>
   <div class="body">
-    <img class="pv" id="ocrImg" alt="">
+    <div class="cropw" id="cropw"><div class="cw" id="cw"><img class="pv" id="ocrImg" alt=""><div id="sel"></div></div></div>
+    <div class="mode" id="ocrMode"></div>
     <div class="st" id="ocrSt"></div>
-    <div id="ocrOut"><div class="hint">Chụp menu, biển báo, nhãn hàng…<br>App tìm đoạn chữ Trung lớn nhất và dịch trước,<br>các mảnh nhỏ để bên dưới, chạm mới dịch.<br><small>Lần đầu cần tải bộ đọc chữ (~20 MB), lần sau nhanh hơn.</small></div></div>
+    <div id="ocrOut"><div class="hint">Chụp menu, biển báo, nhãn hàng, trang sách…<br>Sau khi chụp, <b>kéo ngón tay khoanh đúng đoạn cần dịch</b> rồi bấm Dịch.<br>Mẹo: nếu chữ đang ở trên màn hình điện thoại, chụp màn hình (screenshot) sẽ rõ hơn chụp bằng camera.<br><small>Lần đầu cần tải bộ đọc chữ (~20 MB), lần sau nhanh hơn.</small></div></div>
   </div>
   <div class="acts">
+    <button class="big" id="ocrGo" style="display:none">✅ Dịch cả ảnh</button>
     <button class="big" id="ocrShoot">📷 Chụp ảnh</button>
     <button id="ocrPick">🖼 Chọn ảnh</button>
   </div>
@@ -358,46 +365,141 @@ async function trZhVi(text) {
 function cleanLine(t) {
   return t.replace(/\s+/g, ' ').replace(/([\u3400-\u9fff\uff00-\uffef，。、：；！？（）])\s+(?=[\u3400-\u9fff\uff00-\uffef，。、：；！？（）])/g, '$1').trim();
 }
-async function runOcr(file) {
+/* ---- ảnh + khoanh vùng ---- */
+const st = { full: null, sel: null };
+const cw = document.getElementById('cw'), selEl = document.getElementById('sel'), goBtn = document.getElementById('ocrGo');
+const keyOf = () => { try { return localStorage.getItem('gemini_key') || ''; } catch (e) { return ''; } };
+function showMode() {
+  document.getElementById('ocrMode').innerHTML = keyOf() ? 'Chế độ: <b>AI Gemini</b> (đọc + dịch bằng AI, chính xác hơn)' : 'Chế độ: đọc chữ trên máy · bấm <b>⚙ AI</b> để bật dịch bằng AI (chính xác hơn)';
+}
+function setStage(hasPhoto) {
+  document.getElementById('cropw').style.display = hasPhoto ? 'flex' : 'none';
+  goBtn.style.display = hasPhoto ? '' : 'none';
+  document.getElementById('ocrShoot').classList.toggle('big', !hasPhoto);
+  document.getElementById('ocrShoot').textContent = hasPhoto ? '📷 Chụp lại' : '📷 Chụp ảnh';
+  goBtn.textContent = st.sel ? '✅ Dịch vùng chọn' : '✅ Dịch cả ảnh';
+}
+async function loadPhoto(file) {
   if (!file || ocr.busy) return;
-  ocr.busy = true; ocr.out.innerHTML = '';
+  st.full = await shrink(file, 3000, 0); st.sel = null; selEl.style.display = 'none';
+  ocr.img.src = st.full.toDataURL('image/jpeg', 0.9); ocr.img.style.display = 'block';
+  ocr.out.innerHTML = ''; ocrStatus('Kéo ngón tay trên ảnh để khoanh đoạn cần dịch (bỏ qua nếu muốn dịch cả ảnh), rồi bấm ✅ Dịch.');
+  setStage(true);
+}
+(() => { let p0 = null;
+  const pos = e => { const r = cw.getBoundingClientRect(); return [Math.max(0, Math.min(r.width, e.clientX - r.left)), Math.max(0, Math.min(r.height, e.clientY - r.top))]; };
+  const draw = (a, b) => { const x = Math.min(a[0], b[0]), y = Math.min(a[1], b[1]), w = Math.abs(a[0] - b[0]), h = Math.abs(a[1] - b[1]);
+    Object.assign(selEl.style, { left: x + 'px', top: y + 'px', width: w + 'px', height: h + 'px', display: 'block' }); return [x, y, w, h]; };
+  cw.addEventListener('pointerdown', e => { if (!st.full || ocr.busy) return; p0 = pos(e); cw.setPointerCapture(e.pointerId); e.preventDefault(); });
+  cw.addEventListener('pointermove', e => { if (p0) draw(p0, pos(e)); });
+  cw.addEventListener('pointerup', e => { if (!p0) return; const r = draw(p0, pos(e)); p0 = null;
+    if (r[2] < 24 || r[3] < 24) { st.sel = null; selEl.style.display = 'none'; }
+    else { const k = st.full.width / cw.clientWidth; st.sel = r.map(v => Math.round(v * k)); }
+    setStage(true); });
+})();
+function region() {
+  const f = st.full, [x, y, w, h] = st.sel || [0, 0, f.width, f.height];
+  const L = Math.max(w, h), k = Math.min(3, Math.max(1, 2000 / L));
+  const c = document.createElement('canvas'); c.width = Math.round(w * k); c.height = Math.round(h * k);
+  const g = c.getContext('2d'); g.imageSmoothingQuality = 'high'; g.drawImage(f, x, y, w, h, 0, 0, c.width, c.height); return c;
+}
+function enhance(src) { // xám + kéo giãn tương phản cho bộ đọc chữ
+  const c = document.createElement('canvas'); c.width = src.width; c.height = src.height; const g = c.getContext('2d'); g.drawImage(src, 0, 0);
+  const id = g.getImageData(0, 0, c.width, c.height), d = id.data, hist = new Uint32Array(256); const n = d.length / 4;
+  for (let i = 0; i < d.length; i += 4) { const v = (d[i] * 299 + d[i + 1] * 587 + d[i + 2] * 114) / 1000 | 0; d[i] = v; hist[v]++; }
+  let lo = 0, hi = 255, acc = 0; for (; lo < 255; lo++) { acc += hist[lo]; if (acc > n * 0.02) break; } acc = 0; for (; hi > 0; hi--) { acc += hist[hi]; if (acc > n * 0.02) break; }
+  const sc = 255 / Math.max(1, hi - lo);
+  for (let i = 0; i < d.length; i += 4) { const v = Math.max(0, Math.min(255, (d[i] - lo) * sc)); d[i] = d[i + 1] = d[i + 2] = v; }
+  g.putImageData(id, 0, 0); return c;
+}
+function card(vi, zh, auto) { const d = document.createElement('div'); d.className = 'row' + (auto ? '' : ' minor');
+  d.innerHTML = '<div class="vi"></div><div class="zh"></div><div class="py"></div>';
+  const v = d.querySelector('.vi'), z = d.querySelector('.zh'); v.textContent = vi; z.textContent = zh;
+  z.onclick = () => { const py = d.querySelector('.py'); py.textContent = py.textContent ? '' : (window.pinyinPro ? pinyinPro.pinyin(zh) : ''); };
+  v.onclick = () => { if (!v.classList.contains('loading')) speak(v.textContent, 'vi'); };
+  ocr.out.appendChild(d); return { d, v }; }
+
+/* ---- chế độ AI: Gemini đọc + dịch ---- */
+const GEM_PROMPT = 'Ảnh này có chữ tiếng Trung (có thể là ảnh chụp màn hình điện thoại, sách, menu, biển báo). ' +
+  'Hãy đọc TẤT CẢ chữ Trung theo đúng thứ tự đọc; bỏ qua pinyin, chữ Việt/Anh, nút bấm giao diện và chữ trang trí. ' +
+  'Gom thành các khối hợp lý (tiêu đề, từng đoạn văn, từng món kèm giá, từng mục từ vựng). Dựa vào ngữ cảnh để sửa chữ bị mờ. ' +
+  'Dịch mỗi khối sang tiếng Việt tự nhiên, trôi chảy, đúng nghĩa; giữ số và giá tiền (¥). ' +
+  'Chỉ trả về JSON dạng [{"zh":"chữ Trung","vi":"bản dịch"}], khối quan trọng/lớn nhất trước. Nếu không có chữ Trung, trả về [].';
+async function gemini(c) {
+  const b64 = c.toDataURL('image/jpeg', 0.88).split(',')[1], key = keyOf();
+  let lastErr = '';
+  for (const model of ['gemini-flash-latest', 'gemini-2.5-flash', 'gemini-2.0-flash']) {
+    const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent?key=' + encodeURIComponent(key), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ contents: [{ parts: [{ text: GEM_PROMPT }, { inline_data: { mime_type: 'image/jpeg', data: b64 } }] }],
+        generationConfig: { responseMimeType: 'application/json', temperature: 0.2 } }) });
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 404) { lastErr = 'model'; continue; }
+    if (!r.ok) throw new Error((j.error && j.error.message) || ('HTTP ' + r.status));
+    const t = (((j.candidates || [])[0] || {}).content || {}).parts?.map(p => p.text || '').join('') || '[]';
+    const arr = JSON.parse(t.replace(/^```json|```$/g, '').trim());
+    return (Array.isArray(arr) ? arr : (arr.items || [])).filter(x => x && (x.vi || x.zh));
+  }
+  throw new Error(lastErr || 'gemini');
+}
+
+/* ---- chế độ trên máy: Tesseract + MyMemory ---- */
+async function ocrLocal(c) {
+  ocrStatus('Đang chuẩn bị…', 0);
+  const w = await getWorker();
+  const { data } = await w.recognize(enhance(c), {}, { blocks: true, text: true });
+  const lines = []; for (const bl of (data.blocks || [])) for (const p of bl.paragraphs) for (const l of p.lines) lines.push(l);
+  const blocks = groupBlocks(lines);
+  const main = blocks.filter(b => b.main), minor = blocks.filter(b => !b.main && b.han >= 2);
+  if (!main.length && !minor.length) { ocrStatus('Không thấy chữ Trung rõ. Thử khoanh sát đoạn chữ hơn, chụp gần, đủ sáng — hoặc bật ⚙ AI.'); return; }
+  if (!main.length) main.push(...minor.splice(0, minor.length).sort((a, b) => b.han - a.han).slice(0, 3));
+  const go = async (b, r) => { r.v.classList.add('loading'); r.v.textContent = 'Đang dịch…';
+    try { r.v.textContent = await trLong(b.text); } catch (e) { r.v.textContent = '⚠ Chưa dịch được đoạn này'; }
+    r.v.classList.remove('loading'); r.done = true; };
+  const M = main.map(b => ({ b, r: card('Đang dịch…', b.text, true) }));
+  if (minor.length) {
+    const h = document.createElement('div'); h.className = 'sec'; h.textContent = 'Phần nhỏ khác (' + minor.length + ') · chạm từng mục để dịch'; ocr.out.appendChild(h);
+    minor.forEach(b => { const r = card('Chạm để dịch', b.text, false); r.d.onclick = e => { if (!r.done && !r.busy && !e.target.classList.contains('zh')) { r.busy = true; go(b, r); } }; });
+  }
+  let n = 0; const queue = [...M].sort((a, b) => b.b.han - a.b.han);
+  ocrStatus('Đang dịch ' + M.length + ' đoạn chính…', 0);
+  await Promise.all([0, 1].map(async () => { while (queue.length) { const q = queue.shift(); await go(q.b, q.r); n++;
+    ocrStatus('Đã dịch ' + n + '/' + M.length + ' đoạn · chạm bản dịch để nghe, chạm chữ Trung để xem pinyin. Chưa chuẩn? Bật ⚙ AI.', n / M.length); } }));
+}
+
+async function runOcr() {
+  if (!st.full || ocr.busy) return;
+  ocr.busy = true; ocr.out.innerHTML = ''; goBtn.disabled = true;
   try {
-    const c = await shrink(file);
-    ocr.img.src = c.toDataURL('image/jpeg', 0.85); ocr.img.style.display = 'block';
-    ocrStatus('Đang chuẩn bị…', 0);
-    const w = await getWorker();
-    const { data } = await w.recognize(c, {}, { blocks: true, text: true });
-    const lines = []; for (const bl of (data.blocks || [])) for (const p of bl.paragraphs) for (const l of p.lines) lines.push(l);
-    const blocks = groupBlocks(lines);
-    const main = blocks.filter(b => b.main), minor = blocks.filter(b => !b.main && b.han >= 2);
-    if (!main.length && !minor.length) { ocrStatus('Không thấy chữ Trung rõ trong ảnh. Thử chụp gần hơn, đủ sáng, thẳng góc.'); return; }
-    if (!main.length) main.push(...minor.splice(0, minor.length).sort((a, b) => b.han - a.han).slice(0, 3));
-    const mk = (b, auto) => { const d = document.createElement('div'); d.className = 'row' + (auto ? '' : ' minor');
-      d.innerHTML = '<div class="vi' + (auto ? ' loading' : '') + '"></div><div class="zh"></div><div class="py"></div>';
-      d.querySelector('.vi').textContent = auto ? 'Đang dịch…' : 'Chạm để dịch';
-      d.querySelector('.zh').textContent = b.text;
-      d.querySelector('.zh').onclick = () => { const py = d.querySelector('.py'); py.textContent = py.textContent ? '' : (window.pinyinPro ? pinyinPro.pinyin(b.text) : ''); };
-      return { b, d, v: d.querySelector('.vi') }; };
-    const go = async r => { r.v.classList.add('loading'); r.v.textContent = 'Đang dịch…';
-      try { r.v.textContent = await trLong(r.b.text); } catch (e) { r.v.textContent = '⚠ Chưa dịch được đoạn này'; }
-      r.v.classList.remove('loading'); r.done = true; r.v.onclick = () => speak(r.v.textContent, 'vi'); };
-    const M = main.map(b => mk(b, true)); M.forEach(r => ocr.out.appendChild(r.d));
-    if (minor.length) {
-      const h = document.createElement('div'); h.className = 'sec'; h.textContent = 'Phần nhỏ khác (' + minor.length + ') · chạm từng mục để dịch'; ocr.out.appendChild(h);
-      minor.forEach(b => { const r = mk(b, false); r.d.onclick = e => { if (!r.done && !r.busy && e.target !== r.d.querySelector('.zh')) { r.busy = true; go(r); } }; ocr.out.appendChild(r.d); });
+    const c = region();
+    if (keyOf()) {
+      ocrStatus('AI đang đọc và dịch…', 0.3);
+      try {
+        const items = await gemini(c);
+        if (!items.length) { ocrStatus('AI không thấy chữ Trung trong vùng này. Thử khoanh lại.'); return; }
+        items.forEach(x => card(x.vi || '', x.zh || '', true));
+        ocrStatus('Đã dịch ' + items.length + ' khối bằng AI · chạm bản dịch để nghe, chạm chữ Trung để xem pinyin', 1);
+        return;
+      } catch (e) {
+        ocrStatus('AI lỗi (' + (e.message || '').slice(0, 80) + ') → chuyển sang đọc trên máy…');
+      }
     }
-    ocrStatus('Đang dịch ' + M.length + ' đoạn chính…', 0);
-    let n = 0; const queue = [...M].sort((a, b) => b.b.han - a.b.han);
-    await Promise.all([0, 1].map(async () => { while (queue.length) { await go(queue.shift()); n++; ocrStatus('Đã dịch ' + n + '/' + M.length + ' đoạn chính · chạm bản dịch để nghe, chạm chữ Trung để xem pinyin', n / M.length); } }));
+    await ocrLocal(c);
   } catch (e) {
     ocrStatus(e && e.message === 'load' ? 'Không tải được bộ đọc chữ — kiểm tra mạng rồi thử lại.' : 'Có lỗi khi đọc ảnh — thử lại ảnh khác.');
-  } finally { ocr.busy = false; }
+  } finally { ocr.busy = false; goBtn.disabled = false; }
 }
-document.getElementById('camBtn').addEventListener('click', () => { if (activeHalf) stopMic(); ocr.el.classList.add('on'); });
+document.getElementById('camBtn').addEventListener('click', () => { if (activeHalf) stopMic(); ocr.el.classList.add('on'); showMode(); });
 document.getElementById('ocrClose').addEventListener('click', () => ocr.el.classList.remove('on'));
 document.getElementById('ocrShoot').addEventListener('click', () => document.getElementById('fShoot').click());
 document.getElementById('ocrPick').addEventListener('click', () => document.getElementById('fPick').click());
-for (const id of ['fShoot', 'fPick']) document.getElementById(id).addEventListener('change', e => { runOcr(e.target.files[0]); e.target.value = ''; });
+goBtn.addEventListener('click', runOcr);
+document.getElementById('ocrAI').addEventListener('click', () => {
+  const k = prompt('Dán Gemini API key (miễn phí tại aistudio.google.com → Get API key).\nĐể trống rồi OK để tắt chế độ AI.\nKey chỉ lưu trên máy này.', keyOf());
+  if (k === null) return; try { k.trim() ? localStorage.setItem('gemini_key', k.trim()) : localStorage.removeItem('gemini_key'); } catch (e) {}
+  showMode(); toast(k.trim() ? 'Đã bật dịch bằng AI' : 'Đã tắt AI, dùng đọc trên máy');
+});
+for (const id of ['fShoot', 'fPick']) document.getElementById(id).addEventListener('change', e => { loadPhoto(e.target.files[0]); e.target.value = ''; });
 </script>
 </body>
 </html>
